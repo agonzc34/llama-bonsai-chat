@@ -1,0 +1,310 @@
+name: llama-bonsai-chat
+
+services:
+  llama:
+    build:
+      # The llama.cpp source tree (branch prism) is the build context. Override
+      # LLAMA_CPP_SRC in .env if it lives elsewhere.
+      context: ${LLAMA_CPP_SRC:-../llama-bonsai}
+      # This Dockerfile lives in this repo, and compose resolves it relative to
+      # the build context above - hence the ../. If the repo is not a sibling
+      # named llama-bonsai-chat, override LLAMA_CHAT_DOCKERFILE in .env.
+      dockerfile: ${LLAMA_CHAT_DOCKERFILE:-../llama-bonsai-chat/Dockerfile}
+      args:
+        CUDA_DOCKER_ARCH: "${CUDA_ARCH:-86}"
+        GGML_NATIVE_BUILD: "${GGML_NATIVE_BUILD:-ON}"
+        GGML_AVX_VNNI_BUILD: "OFF"
+    image: llama-bonsai:cuda-prism
+    restart: unless-stopped
+    ports:
+      - "${LLAMA_PORT:-8080}:8080"
+    volumes:
+      - ./models:/models:ro
+    # On a multi-GPU host, pin one card:
+    #environment:
+    #  CUDA_VISIBLE_DEVICES: "0"
+    command:
+      - -m
+      - /models/${MODEL_FILE:-Ternary-Bonsai-2-27B-PQ2_0.gguf}
+      - --alias
+      - "${MODEL_ALIAS:-Ternary-Bonsai-2-27B-PQ2_0}"
+      - -ngl
+      - "${N_GPU_LAYERS:-99}"
+      - -fa
+      - "on"
+      - -c
+      - "${CTX_SIZE:-32768}"
+      - --temp
+      - "1.0"
+      - --top-p
+      - "0.95"
+      - --top-k
+      - "20"
+      - --min-p
+      - "0.05"
+      - -n
+      - "${N_PREDICT:-16384}"
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "8080"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 30
+      start_period: 300s
+
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:v0.11.4
+    restart: unless-stopped
+    ports:
+      - "${WEBUI_PORT:-3000}:8080"
+    volumes:
+      - open-webui-data:/app/backend/data
+    environment:
+      OPENAI_API_BASE_URL: http://llama:8080/v1
+      OPENAI_API_KEY: "no-key-required"
+      ENABLE_OLLAMA_API: "false"
+
+      # Model preselected in the picker, and defaults for its sampling and
+      # answer length (the reasoning the model emits counts against max_tokens).
+      DEFAULT_MODELS: "${MODEL_ALIAS:-Ternary-Bonsai-2-27B-PQ2_0}"
+      DEFAULT_MODEL_PARAMS: '{"max_tokens": 4096, "temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.05}'
+
+      # Internet search and page reading, served by firecrawl-api below (in this
+      # same compose). No API key: USE_DB_AUTHENTICATION is false.
+      ENABLE_WEB_SEARCH: "true"
+      WEB_SEARCH_ENGINE: "firecrawl"
+      FIRECRAWL_API_BASE_URL: "${FIRECRAWL_API_BASE_URL:-http://firecrawl-api:3002}"
+      FIRECRAWL_API_KEY: ""
+      FIRECRAWL_TIMEOUT: "60"
+      WEB_SEARCH_RESULT_COUNT: "3"
+      WEB_SEARCH_CONCURRENT_REQUESTS: "3"
+      # hand search results to the model directly instead of embedding them
+      BYPASS_EMBEDDING_AND_RETRIEVAL: "true"
+      WEB_LOADER_ENGINE: "firecrawl"
+
+      # Documents / RAG. Embeddings run on the CPU: the GPU is full of model.
+      # Multilingual (Spanish + English) with the query/passage prefixes that
+      # e5 models expect.
+      RAG_EMBEDDING_ENGINE: ""
+      RAG_EMBEDDING_MODEL: "intfloat/multilingual-e5-small"
+      RAG_EMBEDDING_QUERY_PREFIX: "query: "
+      RAG_EMBEDDING_CONTENT_PREFIX: "passage: "
+      RAG_TOP_K: "3"
+      RAG_FILE_MAX_SIZE: "50"
+      # the image already caches embedding models inside /app/backend/data,
+      # i.e. in this service's volume, so they survive a recreate
+      HF_HOME: "/app/backend/data/hf_cache"
+
+      # Speech to text. With an empty AUDIO_STT_ENGINE this build transcribes
+      # locally with faster-whisper, on this container's CPU. base is
+      # multilingual and auto-detects Spanish or English; "small" is slower and
+      # better for accented or noisy speech.
+      AUDIO_STT_ENGINE: ""
+      WHISPER_MODEL: "base"
+      WHISPER_COMPUTE_TYPE: "int8"
+      # WHISPER_LANGUAGE: "es"   # empty (default) = auto-detect per request
+
+      # Text to speech: Piper (OHF-Voice/piper1-gpl) on this container's CPU,
+      # through the tts service below. Voice "alloy" speaks English, "echo"
+      # speaks Spanish.
+      AUDIO_TTS_ENGINE: "openai"
+      AUDIO_TTS_OPENAI_API_BASE_URL: "http://tts:8000/v1"
+      AUDIO_TTS_OPENAI_API_KEY: "sk-local"
+      AUDIO_TTS_MODEL: "tts-1"
+      AUDIO_TTS_VOICE: "alloy"
+      AUDIO_TTS_SPLIT_ON: "punctuation"
+
+      # The model has one 32k context shared by the slots; compact before the
+      # prompt overflows it.
+      ENABLE_CONTEXT_COMPACTION: "true"
+      CONTEXT_COMPACTION_TOKEN_THRESHOLD: "20000"
+      CONTEXT_COMPACTION_RETENTION_PERCENTAGE: "40"
+
+      # Fewer background LLM calls - each one costs seconds on a single GPU.
+      ENABLE_TITLE_GENERATION: "true"
+      ENABLE_TAGS_GENERATION: "false"
+      ENABLE_FOLLOW_UP_GENERATION: "false"
+      # In 0.11.x the chat UI itself decides which background tasks to request,
+      # from per-user interface settings that default to ON. These admin
+      # defaults are what actually removes follow-up suggestions and auto-tags
+      # for every user; the ENABLE_* flags above only cover the task API.
+      DEFAULT_INTERFACE_SETTINGS: '{"autoFollowUps": false, "autoTags": false}'
+
+      # API keys, for scripts that talk to Open WebUI itself.
+      ENABLE_API_KEYS: "true"
+
+      # Once the admin account exists, uncomment to stop new registrations:
+      # ENABLE_SIGNUP: "false"
+    depends_on:
+      llama:
+        condition: service_healthy
+      firecrawl-api:
+        condition: service_started
+      tts:
+        condition: service_started
+
+  # ---------------------------------------------------------------------------
+  # Firecrawl: internet search and page reading for Open WebUI.
+  #
+  # Internal to this compose - no host port is published, so it never clashes
+  # with the separate firecrawl stack in ../firecrawl (which stays running and
+  # untouched). The build contexts point at that same source tree, and the
+  # images (firecrawl-api, firecrawl-playwright-service, firecrawl-nuq-postgres)
+  # already exist locally, so nothing is rebuilt or downloaded. To build from
+  # the published images instead, comment `build:` and uncomment `image:`.
+  # ---------------------------------------------------------------------------
+  firecrawl-api:
+    image: firecrawl-api
+    build: ${FIRECRAWL_SRC:-../firecrawl}/apps/api
+    # image: ghcr.io/firecrawl/firecrawl
+    restart: unless-stopped
+    command: node dist/src/harness.js --start-docker
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "3002"
+      ENV: local
+      WORKER_PORT: "3005"
+      EXTRACT_WORKER_PORT: "3004"
+      HARNESS_STARTUP_TIMEOUT_MS: "60000"
+      USE_DB_AUTHENTICATION: "false"
+      # dependencies, by service name on this project's network
+      REDIS_URL: redis://firecrawl-redis:6379
+      REDIS_RATE_LIMIT_URL: redis://firecrawl-redis:6379
+      NUQ_RABBITMQ_URL: amqp://firecrawl-rabbitmq:5672
+      PLAYWRIGHT_MICROSERVICE_URL: http://firecrawl-playwright:3000/scrape
+      POSTGRES_HOST: firecrawl-postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
+      # queue and browser sizing
+      NUM_WORKERS_PER_QUEUE: "8"
+      CRAWL_CONCURRENT_REQUESTS: "10"
+      MAX_CONCURRENT_JOBS: "5"
+      BROWSER_POOL_SIZE: "5"
+      # Optional: an LLM enables the extract/JSON endpoints, not search.
+      # OPENAI_API_KEY: ""
+      # OPENAI_BASE_URL: http://llama:8080/v1
+    # To reach the API from the host, uncomment and use a free port
+    # (3002 belongs to the other firecrawl stack):
+    #ports:
+    #  - "3003:3002"
+    depends_on:
+      firecrawl-redis:
+        condition: service_started
+      firecrawl-playwright:
+        condition: service_started
+      firecrawl-rabbitmq:
+        condition: service_healthy
+    cpus: 4.0
+    mem_limit: 8G
+    memswap_limit: 8G
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+        compress: "true"
+
+  firecrawl-playwright:
+    image: firecrawl-playwright-service
+    build: ${FIRECRAWL_SRC:-../firecrawl}/apps/playwright-service-ts
+    restart: unless-stopped
+    environment:
+      PORT: "3000"
+      MAX_CONCURRENT_PAGES: "10"
+    cpus: 2.0
+    mem_limit: 4G
+    memswap_limit: 4G
+    tmpfs:
+      - /tmp/.cache:noexec,nosuid,size=1g
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+        compress: "true"
+
+  firecrawl-redis:
+    image: redis:alpine
+    restart: unless-stopped
+    command: redis-server --bind 0.0.0.0
+    logging:
+      driver: json-file
+      options:
+        max-size: 5m
+        max-file: "2"
+        compress: "true"
+
+  firecrawl-rabbitmq:
+    image: rabbitmq:3-management
+    restart: unless-stopped
+    command: rabbitmq-server
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_running"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    logging:
+      driver: json-file
+      options:
+        max-size: 5m
+        max-file: "2"
+        compress: "true"
+
+  firecrawl-postgres:
+    image: firecrawl-nuq-postgres
+    build: ${FIRECRAWL_SRC:-../firecrawl}/apps/nuq-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+        compress: "true"
+
+  # ---------------------------------------------------------------------------
+  # Piper TTS (OHF-Voice/piper1-gpl), CPU only, behind an OpenAI-compatible
+  # /v1/audio/speech endpoint (tts/app.py). Voices: alloy = English
+  # (en_US-lessac-medium), echo = Spanish (es_ES-davefx-medium). Voices are
+  # baked into the image, so it needs no network at run time.
+  # ---------------------------------------------------------------------------
+  tts:
+    image: llama-bonsai-tts:piper
+    build: ./tts
+    restart: unless-stopped
+    # To reach it from the host, uncomment and pick a free port:
+    #ports:
+    #  - "8001:8000"
+    environment:
+      OMP_NUM_THREADS: "6"
+    cpus: 6.0
+    mem_limit: 2G
+    logging:
+      driver: json-file
+      options:
+        max-size: 5m
+        max-file: "2"
+        compress: "true"
+
+volumes:
+  open-webui-data:
