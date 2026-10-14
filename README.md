@@ -1,12 +1,13 @@
 # llama-bonsai chat stack
 
 llama.cpp (PrismML fork of ggml-org/llama.cpp, branch `prism`) built with CUDA,
-serving `Ternary-Bonsai-2-27B-PQ2_0.gguf`, with Open WebUI in front of it.
+serving `Ternary-Bonsai-2-27B-PQ2_0.gguf` with its vision projector, and Open
+WebUI in front of it.
 
     llama-bonsai-chat/
       Dockerfile           CUDA build of the fork, produces llama-server
       docker-compose.yml   llama + open-webui + firecrawl (7 services)
-      .env                 model, ports, -ngl, CUDA arch
+      .env                 model, ports, -ngl, context, CUDA arch
       models/              .gguf files, bind-mounted read-only
       README.md
 
@@ -15,7 +16,14 @@ The image fetches the fork itself at build time (see `LLAMA_CPP_REF`), so no
 
 ## Quick start
 
-1. Put the model in `models/` (a hard link or copy of `Ternary-Bonsai-*.gguf`).
+1. Put the model and its vision projector in `models/` (a hard link or copy;
+   both are in `prism-ml/Ternary-Bonsai-2-27B-gguf`):
+
+       Ternary-Bonsai-2-27B-PQ2_0.gguf
+       Ternary-Bonsai-2-27B-mmproj-Q8_0.gguf
+
+   `MMPROJ_FILE` in `.env` selects the projector; the compose command passes it
+   as `--mmproj`, which is what enables image input.
 
 2. Build and start:
 
@@ -83,11 +91,29 @@ on the CPU.
 
 ### -ngl / --n-gpu-layers
 
-Number of layers to run on the GPU, not megabytes. `-ngl 99` offloads every
-layer the model has. The rest run on the CPU, so a partial offload costs more
-than its share: on this box the fused Gated Delta Net kernels get disabled as
+Number of layers to run on the GPU, not megabytes. Bonsai is a dense `qwen35`
+model (64 layers, no experts), so this is the only VRAM knob - there is nothing
+to split with `--n-cpu-moe`. The rest run on the CPU, so a partial offload costs
+more than its share: on this box the fused Gated Delta Net kernels get disabled as
 soon as one layer stays on the CPU, which took throughput from ~35 tok/s
 (`-ngl 99`) down to ~10.6 tok/s (`-ngl 45`). Watch `nvidia-smi` while it loads.
+
+Measured here with the default 64k context and the mmproj loaded
+(`Ternary-Bonsai-2-27B-PQ2_0`), each row leaving ~0.4-0.7 GiB free:
+
+| GPU target | `-ngl` | VRAM used |
+|------------|--------|-----------|
+| 12 GB      | 57     | 11.4 GiB  |
+| 8 GB       | 33     |  7.6 GiB  |
+| 6 GB       | 19     |  5.3 GiB  |
+
+That is ~0.16 GiB per layer on the GPU. Context and slot count are part of the
+budget too: at the old 32k context the same model used ~1 GiB less, so raising
+`CTX_SIZE` pushes `-ngl` down to stay in the same VRAM. `-ngl 99` (all 64 layers)
+needs ~12.7 GiB once context and mmproj are counted.
+
+Without `--parallel`, the server picks 4 slots that share one unified KV cache: a
+single chat can use the whole 64k, and concurrent ones share it.
 
 ### Choosing the GPU
 

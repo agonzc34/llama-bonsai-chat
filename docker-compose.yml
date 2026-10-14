@@ -23,6 +23,8 @@ services:
     command:
       - -m
       - /models/${MODEL_FILE:-Ternary-Bonsai-2-27B-PQ2_0.gguf}
+      - --mmproj
+      - /models/${MMPROJ_FILE:-Ternary-Bonsai-2-27B-mmproj-Q8_0.gguf}
       - --alias
       - "${MODEL_ALIAS:-Ternary-Bonsai-2-27B-PQ2_0}"
       - -ngl
@@ -30,7 +32,7 @@ services:
       - -fa
       - "on"
       - -c
-      - "${CTX_SIZE:-32768}"
+      - "${CTX_SIZE:-65536}"
       - --temp
       - "1.0"
       - --top-p
@@ -102,7 +104,7 @@ services:
       # i.e. in this service's volume, so they survive a recreate
       HF_HOME: "/app/backend/data/hf_cache"
 
-      # The model has one 32k context shared by the slots; compact before the
+      # The model has one 64k context shared by the slots; compact before the
       # prompt overflows it.
       ENABLE_CONTEXT_COMPACTION: "true"
       CONTEXT_COMPACTION_TOKEN_THRESHOLD: "20000"
