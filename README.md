@@ -1,22 +1,30 @@
-# llama-bonsai chat stack
+# llama-chat stack
 
-llama.cpp (PrismML fork of ggml-org/llama.cpp, branch `prism`) built with CUDA,
-serving `Ternary-Bonsai-2-27B-PQ2_0.gguf`, with Open WebUI in front of it.
+upstream llama.cpp (ggerganov/llama.cpp) built with CUDA, serving
+`MiniCPM-V-4_7-35B-A3B-Q4_K_M.gguf` (vision included, via an mmproj projector),
+with Open WebUI in front of it.
 
     llama-bonsai-chat/
-      Dockerfile           CUDA build of the fork, produces llama-server
+      Dockerfile           CUDA build of llama.cpp, produces llama-server
       docker-compose.yml   llama + open-webui + firecrawl (7 services)
       .env                 model, ports, -ngl, CUDA arch
       models/              .gguf files, bind-mounted read-only
       README.md
 
-The build context for the image is the source tree at `../llama-bonsai`
+The build context for the image is the source tree at `../llama.cpp`
 (adjust `context:` in docker-compose.yml if yours lives elsewhere).
 
 ## Quick start
 
-1. Put the model in `models/` (this folder already hard-links the one from
-   `../llama-bonsai/build`).
+1. Put the model and its vision projector in `models/` (a hard link works if
+   they already exist elsewhere on the same filesystem):
+
+       hf download openbmb/MiniCPM-V-4.7-35B-A3B-gguf \
+           MiniCPM-V-4_7-35B-A3B-Q4_K_M.gguf mmproj-model-f16-4x.gguf \
+           --local-dir models
+
+   That is ~22 GB, not tracked by git. Any quant from that repo works; set
+   `MODEL_FILE` in `.env` to whatever you download.
 
 2. Build and start:
 
@@ -67,7 +75,7 @@ covers CUDA 12.x and 13.x). Compose asks for it with
 which is the compose spelling of `docker run --gpus all`. The equivalent
 one-off command:
 
-    docker run --rm --gpus all llama-bonsai:cuda-prism -m /models/<model> -ngl 99
+    docker run --rm --gpus all llama-chat:cuda -m /models/<model> -ngl 99
 
 Verify from inside a container:
 
@@ -75,20 +83,41 @@ Verify from inside a container:
 
 That is the real proof, because the driver is injected from the host: if
 nvidia-smi works in there, CUDA works. Watch the host's `nvidia-smi` while the
-container loads too - a full offload of this model takes about 9.9 GB.
+container loads too. This model is far too large to fit in VRAM, so expect only
+part of it on the GPU (see `--n-cpu-moe` below).
 
-This fork prints nothing about layer offload at the default verbosity (the log
-goes from "loading model" straight to "listening on"), so judge the GPU by
-nvidia-smi and by the tokens/s: ~28 tok/s at `-ngl 99`, ~5 tok/s with everything
-on the CPU.
+upstream llama.cpp logs each layer it offloads and a `load_tensors: offloaded N/M
+layers to GPU` line, so the server log is the first place to look; `nvidia-smi`
+confirms the VRAM actually in use.
 
-### -ngl / --n-gpu-layers
+### --n-gpu-layers and --n-cpu-moe
 
-Number of layers to run on the GPU, not megabytes. `-ngl 99` offloads every
-layer the model has. The rest run on the CPU, so a partial offload costs more
-than its share: on this box the fused Gated Delta Net kernels get disabled as
-soon as one layer stays on the CPU, which took throughput from ~35 tok/s
-(`-ngl 99`) down to ~10.6 tok/s (`-ngl 45`). Watch `nvidia-smi` while it loads.
+`-ngl` is the number of layers to run on the GPU, not megabytes; `-ngl 99`
+offloads every layer it can. The Q4_K_M weights are ~21 GB and this box has a
+12 GB GPU, so a plain `-ngl 99` will not fit and the load fails.
+
+MiniCPM-V-4.7-35B-A3B is a Mixture-of-Experts model (40 layers, 256 experts, ~3B
+active), and llama.cpp can split it by tensor instead of by layer: `--n-cpu-moe N`
+keeps the expert weights of the first N layers on the CPU while the attention and
+dense parts of every layer stay on the GPU. `N_CPU_MOE=0` puts every expert on the
+GPU; `99` keeps them all on the CPU.
+
+The weights break down (Q4_K_M) as: embeddings/output 0.65 GiB, attention + dense
++ norms 0.88 GiB across all layers, a KV cache of 2.50 GiB at 32k context, and the
+expert tensors 18.2 GiB - 0.45 GiB per layer. So the GPU spends a fixed ~4.0 GiB
+before a single expert is offloaded, and `N_CPU_MOE` trades that 0.45 GiB-per-layer
+expert slice against the VRAM budget. Measured on this box (32k ctx, mmproj):
+
+| GPU target | `N_CPU_MOE` | VRAM used |
+|------------|-------------|-----------|
+| 12 GB      | 24          | 11.3 GiB  |
+| 8 GB       | 33 (default)|  7.4 GiB  |
+| 6 GB       | 37          |  5.5 GiB  |
+
+Lower `N_CPU_MOE` by 1 per ~0.45 GiB of headroom you want (a card that also drives
+a display needs some), or raise it to free VRAM. The KV cache is the other big
+lever: halving `CTX_SIZE` to 16384 frees about 1.25 GiB, which is ~3 more expert
+layers on the GPU.
 
 ### Choosing the GPU
 
@@ -130,17 +159,28 @@ on a different CPU.
     docker compose logs -f llama          # server log
     docker compose restart llama
     docker compose down                   # stop, keeps the Open WebUI volume
-    docker compose up -d --build          # rebuild after updating the source
+    docker compose up -d --build          # rebuild after changing LLAMA_CPP_REF
     docker compose exec llama nvidia-smi
     docker compose exec llama llama-cli -m /models/<model> -ngl 0 -p hi -n 16
 
-After `git pull` in `../llama-bonsai`, `docker compose up -d --build` is all it
-takes to move to the new revision.
+The llama image clones llama.cpp at build time, so moving to a newer upstream is
+a one-liner: set `LLAMA_CPP_REF` in `.env` (a tag, branch or commit) and run
+`docker compose up -d --build`. Nothing needs to be checked out next to this repo.
 
 Changing the model: drop the `.gguf` into `models/`, set `MODEL_FILE` and
 `MODEL_ALIAS` in `.env`, `docker compose up -d`. The alias is what Open WebUI
 puts in its model picker; without it the model id is the full path inside the
 container (`/models/...`).
+
+## Vision
+
+MiniCPM-V takes images as well as text. The compose command passes
+`--mmproj /models/${MMPROJ_FILE}`, which loads the vision projector next to the
+language model, so uploads in Open WebUI work. If the model does not show an
+image button, enable the model's Vision capability in Open WebUI (Admin ->
+Models, or the capability toggle in the model's settings) - Open WebUI does not
+always auto-detect it for an arbitrary OpenAI-compatible endpoint. Set
+`MMPROJ_FILE=` empty to run the model as text-only.
 
 ## Chatbot features
 
@@ -149,8 +189,8 @@ running stack:
 
 - Internet search: ENABLE_WEB_SEARCH + WEB_SEARCH_ENGINE=firecrawl, served by
   firecrawl-api inside this same compose. No API key, no rate limit, nothing
-  leaves the machine, and it publishes no host port, so it cannot clash with the
-  separate firecrawl stack in ../firecrawl (which this stack leaves alone).
+  leaves the machine, and it publishes no host port, so it cannot clash with any
+  other firecrawl stack on the host.
 - Page reading: WEB_LOADER_ENGINE=firecrawl, so "summarise this URL" and the
   expansion of search results go through the same local service.
 - Search cost kept low: WEB_SEARCH_RESULT_COUNT=3 and
@@ -178,12 +218,8 @@ model for titles/compaction, subagents and channels.
 
 Optional, one line each in the compose file:
 
-- Voice input: on. An empty AUDIO_STT_ENGINE means local faster-whisper on this
-  container's CPU (WHISPER_MODEL=base, int8) - measured here at 11 s of audio
-  transcribed in 0.8 s, with Spanish/English auto-detected.
-- Speech output: Piper (OHF-Voice/piper1-gpl) in the tts service, also on CPU.
-  Voice alloy speaks English and echo speaks Spanish; both voices are baked into
-  the image.
+- Image input: on. See the Vision section above (mmproj + the model's Vision
+  capability).
 - Code execution: already enabled with the pyodide engine, which runs Python in
   the browser. Real Python with a filesystem needs a Jupyter container.
 - Hardening: after creating the admin account, set ENABLE_SIGNUP=false. The
@@ -196,44 +232,18 @@ Optional, one line each in the compose file:
 Open WebUI's search and page reading are served by five containers that come up
 with this stack: firecrawl-api (the HTTP API on :3002, internal only),
 firecrawl-playwright (renders pages), firecrawl-rabbitmq (queue), firecrawl-redis
-(rate limiting and cache) and firecrawl-postgres (queue state). The images
-(firecrawl-api, firecrawl-playwright-service, firecrawl-nuq-postgres) are already
-on this machine and are reused, so the first `up` builds and downloads nothing.
+(rate limiting and cache) and firecrawl-postgres (queue state). The API, browser
+and database images are pulled from ghcr.io (firecrawl/firecrawl,
+firecrawl/playwright-service, firecrawl/nuq-postgres), so no firecrawl source
+checkout is needed.
 
 They are internal on purpose: no host port is published, which keeps them clear
-of the standalone firecrawl stack in ../firecrawl. To poke the API from the host,
-uncomment the `ports:` block on firecrawl-api in docker-compose.yml and pick a
-free port (3002 is taken).
+of any other firecrawl stack. To poke the API from the host, uncomment the
+`ports:` block on firecrawl-api in docker-compose.yml and pick a free port (3002
+is taken).
 
 Queue state in redis and postgres is deliberately not persisted - if a crawl is
 in flight while the stack restarts, that job is lost, which is fine for search.
-
-### Speech (Whisper in, Piper out)
-
-Both run on this host's CPU, so neither touches the GPU budget.
-
-Speech to text: local faster-whisper inside the open-webui container. In this
-build an empty `AUDIO_STT_ENGINE` selects that local path, not the browser.
-Measured: 11 s of English audio transcribed in 0.8 s, and a synthetic Spanish
-clip auto-detected at 0.94. `WHISPER_MODEL=base` is multilingual; `small` is
-slower and better with accents or noise.
-
-Text to speech: the `tts` service, Piper (OHF-Voice/piper1-gpl) behind an
-OpenAI-compatible `/v1/audio/speech` endpoint (`tts/app.py`, built by
-`tts/Dockerfile`). Two medium voices are baked into the image, one per language,
-selected by voice:
-
-    alloy   English  (en_US-lessac-medium)
-    echo    Spanish  (es_ES-davefx-medium)
-
-Measured warm latency: 0.56 s per sentence in English, 0.46 s in Spanish. The
-image is 920 MB, needs no torch, and the wheel embeds espeak-ng. Open WebUI asks
-for mp3; the server transcodes with ffmpeg.
-
-To add a voice, take a name from https://huggingface.co/rhasspy/piper-voices, add
-it to VOICES in tts/app.py, add it to the download loop in tts/Dockerfile, then
-`docker compose up -d --build tts`. Piper also takes `speed` (mapped to
-length_scale) and multi-speaker voices via the `speaker` field.
 
 ### Changing a setting later
 
@@ -250,10 +260,12 @@ authoritative, at the price of UI changes not surviving a restart.
 
 ### Throughput budget
 
-Measured here with -ngl 99: about 31 tokens/s generated and 528 tokens/s of
-prompt processing, so 20k tokens of context is roughly 38 s before the first
-word appears. That is why search results and RAG chunks are kept small, and why
-anything calling the model in the background is switched off.
+There are no measured numbers for this model yet: some experts are always on the
+CPU (the default `N_CPU_MOE=33` leaves most of them there), so generation is
+partly CPU-bound and prompt processing is slow - 20k tokens of context can take a
+long while before the first word appears. That is why search results and RAG
+chunks are kept small, and why anything calling the model in the background is
+switched off. Moving experts to the GPU (lowering `N_CPU_MOE`) is the main lever.
 
 ## Windows / WSL2
 
@@ -269,7 +281,7 @@ expected to work, and what needs attention:
 - Rebuild the image there, do not copy this one. GGML_NATIVE_BUILD=ON bakes in
   the instruction set of the machine that builds it, so an image built here can
   fault on a different CPU. Set CUDA_ARCH to that machine's GPU (86, 89, 120).
-- Keep the project inside the WSL2 filesystem, not on /mnt/c: reading a 7 GB
+- Keep the project inside the WSL2 filesystem, not on /mnt/c: reading the ~21 GB
   GGUF across the Windows drive mount is slow. The models/ hardlink cannot cross
   filesystems either - copy the .gguf instead of `ln`.
 - A CRLF checkout breaks detect-cuda-arch.sh (`\r: command not found`). Use
@@ -279,8 +291,6 @@ expected to work, and what needs attention:
   %UserProfile%\.wslconfig: `[wsl2]` with `memory=12GB` and `processors=8`.
 - Port 3000 is sometimes inside a Hyper-V reserved range; `netsh int ipv4 show
   excludedportrange protocol=tcp` shows it, and WEBUI_PORT in .env moves it.
-- Firecrawl's build contexts point at ../firecrawl/apps/*: clone that repo
-  alongside, or uncomment the published `image:` lines in the compose file.
 - Without an NVIDIA GPU, drop the `deploy:` block on the llama service and set
   N_GPU_LAYERS=0. It runs, at roughly 5 tok/s instead of 31.
 

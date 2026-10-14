@@ -1,20 +1,17 @@
-name: llama-bonsai-chat
+name: llama-chat
 
 services:
   llama:
     build:
-      # The llama.cpp source tree (branch prism) is the build context. Override
-      # LLAMA_CPP_SRC in .env if it lives elsewhere.
-      context: ${LLAMA_CPP_SRC:-../llama-bonsai}
-      # This Dockerfile lives in this repo, and compose resolves it relative to
-      # the build context above - hence the ../. If the repo is not a sibling
-      # named llama-bonsai-chat, override LLAMA_CHAT_DOCKERFILE in .env.
-      dockerfile: ${LLAMA_CHAT_DOCKERFILE:-../llama-bonsai-chat/Dockerfile}
+      # Context is this repo; the Dockerfile clones the llama.cpp source itself.
+      context: .
+      dockerfile: Dockerfile
       args:
         CUDA_DOCKER_ARCH: "${CUDA_ARCH:-86}"
         GGML_NATIVE_BUILD: "${GGML_NATIVE_BUILD:-ON}"
         GGML_AVX_VNNI_BUILD: "OFF"
-    image: llama-bonsai:cuda-prism
+        LLAMA_CPP_REF: "${LLAMA_CPP_REF:-b11612}"
+    image: llama-chat:cuda
     restart: unless-stopped
     ports:
       - "${LLAMA_PORT:-8080}:8080"
@@ -25,17 +22,21 @@ services:
     #  CUDA_VISIBLE_DEVICES: "0"
     command:
       - -m
-      - /models/${MODEL_FILE:-Ternary-Bonsai-2-27B-PQ2_0.gguf}
+      - /models/${MODEL_FILE:-MiniCPM-V-4_7-35B-A3B-Q4_K_M.gguf}
+      - --mmproj
+      - /models/${MMPROJ_FILE:-mmproj-model-f16-4x.gguf}
       - --alias
-      - "${MODEL_ALIAS:-Ternary-Bonsai-2-27B-PQ2_0}"
+      - "${MODEL_ALIAS:-MiniCPM-V-4.7-35B-A3B}"
       - -ngl
       - "${N_GPU_LAYERS:-99}"
+      - --n-cpu-moe
+      - "${N_CPU_MOE:-99}"
       - -fa
       - "on"
       - -c
       - "${CTX_SIZE:-32768}"
       - --temp
-      - "1.0"
+      - "0.0"
       - --top-p
       - "0.95"
       - --top-k
@@ -76,7 +77,7 @@ services:
 
       # Model preselected in the picker, and defaults for its sampling and
       # answer length (the reasoning the model emits counts against max_tokens).
-      DEFAULT_MODELS: "${MODEL_ALIAS:-Ternary-Bonsai-2-27B-PQ2_0}"
+      DEFAULT_MODELS: "${MODEL_ALIAS:-MiniCPM-V-4.7-35B-A3B}"
       DEFAULT_MODEL_PARAMS: '{"max_tokens": 4096, "temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.05}'
 
       # Internet search and page reading, served by firecrawl-api below (in this
@@ -105,25 +106,6 @@ services:
       # i.e. in this service's volume, so they survive a recreate
       HF_HOME: "/app/backend/data/hf_cache"
 
-      # Speech to text. With an empty AUDIO_STT_ENGINE this build transcribes
-      # locally with faster-whisper, on this container's CPU. base is
-      # multilingual and auto-detects Spanish or English; "small" is slower and
-      # better for accented or noisy speech.
-      AUDIO_STT_ENGINE: ""
-      WHISPER_MODEL: "base"
-      WHISPER_COMPUTE_TYPE: "int8"
-      # WHISPER_LANGUAGE: "es"   # empty (default) = auto-detect per request
-
-      # Text to speech: Piper (OHF-Voice/piper1-gpl) on this container's CPU,
-      # through the tts service below. Voice "alloy" speaks English, "echo"
-      # speaks Spanish.
-      AUDIO_TTS_ENGINE: "openai"
-      AUDIO_TTS_OPENAI_API_BASE_URL: "http://tts:8000/v1"
-      AUDIO_TTS_OPENAI_API_KEY: "sk-local"
-      AUDIO_TTS_MODEL: "tts-1"
-      AUDIO_TTS_VOICE: "alloy"
-      AUDIO_TTS_SPLIT_ON: "punctuation"
-
       # The model has one 32k context shared by the slots; compact before the
       # prompt overflows it.
       ENABLE_CONTEXT_COMPACTION: "true"
@@ -150,23 +132,16 @@ services:
         condition: service_healthy
       firecrawl-api:
         condition: service_started
-      tts:
-        condition: service_started
 
   # ---------------------------------------------------------------------------
   # Firecrawl: internet search and page reading for Open WebUI.
   #
   # Internal to this compose - no host port is published, so it never clashes
-  # with the separate firecrawl stack in ../firecrawl (which stays running and
-  # untouched). The build contexts point at that same source tree, and the
-  # images (firecrawl-api, firecrawl-playwright-service, firecrawl-nuq-postgres)
-  # already exist locally, so nothing is rebuilt or downloaded. To build from
-  # the published images instead, comment `build:` and uncomment `image:`.
+  # with a separate firecrawl stack elsewhere on the host. The images are
+  # pulled from ghcr.io, so no firecrawl source checkout is needed.
   # ---------------------------------------------------------------------------
   firecrawl-api:
-    image: firecrawl-api
-    build: ${FIRECRAWL_SRC:-../firecrawl}/apps/api
-    # image: ghcr.io/firecrawl/firecrawl
+    image: ghcr.io/firecrawl/firecrawl
     restart: unless-stopped
     command: node dist/src/harness.js --start-docker
     ulimits:
@@ -221,8 +196,7 @@ services:
         compress: "true"
 
   firecrawl-playwright:
-    image: firecrawl-playwright-service
-    build: ${FIRECRAWL_SRC:-../firecrawl}/apps/playwright-service-ts
+    image: ghcr.io/firecrawl/playwright-service:latest
     restart: unless-stopped
     environment:
       PORT: "3000"
@@ -268,8 +242,7 @@ services:
         compress: "true"
 
   firecrawl-postgres:
-    image: firecrawl-nuq-postgres
-    build: ${FIRECRAWL_SRC:-../firecrawl}/apps/nuq-postgres
+    image: ghcr.io/firecrawl/nuq-postgres:latest
     restart: unless-stopped
     environment:
       POSTGRES_USER: postgres
@@ -282,29 +255,11 @@ services:
         max-file: "3"
         compress: "true"
 
-  # ---------------------------------------------------------------------------
-  # Piper TTS (OHF-Voice/piper1-gpl), CPU only, behind an OpenAI-compatible
-  # /v1/audio/speech endpoint (tts/app.py). Voices: alloy = English
-  # (en_US-lessac-medium), echo = Spanish (es_ES-davefx-medium). Voices are
-  # baked into the image, so it needs no network at run time.
-  # ---------------------------------------------------------------------------
-  tts:
-    image: llama-bonsai-tts:piper
-    build: ./tts
-    restart: unless-stopped
-    # To reach it from the host, uncomment and pick a free port:
-    #ports:
-    #  - "8001:8000"
-    environment:
-      OMP_NUM_THREADS: "6"
-    cpus: 6.0
-    mem_limit: 2G
-    logging:
-      driver: json-file
-      options:
-        max-size: 5m
-        max-file: "2"
-        compress: "true"
+  # Speech services removed: TTS was the `tts` service, STT was local
+  # faster-whisper in open-webui (empty AUDIO_STT_ENGINE).
 
 volumes:
   open-webui-data:
+    # Pinned so the rename from the old "llama-bonsai-chat" project keeps the
+    # existing Open WebUI data (accounts, chats). Drop this to start fresh.
+    name: llama-bonsai-chat_open-webui-data

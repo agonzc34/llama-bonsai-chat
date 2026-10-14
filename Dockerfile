@@ -1,10 +1,12 @@
-# llama.cpp, PrismML fork (branch "prism"), with CUDA - llama-server only.
+# upstream llama.cpp (ggerganov/llama.cpp), with CUDA - llama-server only.
 #
-# The build context is the llama.cpp source tree, this Dockerfile lives outside
-# it (see the build section of docker-compose.yml):
+# The image clones the source itself, so no local checkout is needed. The build
+# context is this repo (see the build section of docker-compose.yml), and only
+# the Dockerfile is read from it:
 #
-#     docker build -t llama-bonsai:cuda-prism \
-#         -f Dockerfile --build-arg CUDA_DOCKER_ARCH=86 ../llama-bonsai
+#     docker build -t llama-chat:cuda \
+#         -f Dockerfile --build-arg CUDA_DOCKER_ARCH=86 \
+#         --build-arg LLAMA_CPP_REF=8c2134a8755d8a9792af513dab20282affe903e4 .
 #
 # The chat UI in this stack is Open WebUI, not the embedded one.
 
@@ -28,6 +30,9 @@ ARG GGML_NATIVE_BUILD=ON
 # Keep OFF on AMD Zen 4 (Ryzen 7000): it has AVX512-VNNI but no VEX AVX-VNNI, so
 # AVX-VNNI codegen emits vpdpbusd instructions the CPU rejects with SIGILL.
 ARG GGML_AVX_VNNI_BUILD=OFF
+# upstream llama.cpp ref to fetch: a commit hash, a release tag (b11612) or a
+# branch. Overridable via LLAMA_CPP_REF.
+ARG LLAMA_CPP_REF=8c2134a8755d8a9792af513dab20282affe903e4
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         gcc-${GCC_VERSION} g++-${GCC_VERSION} build-essential cmake git \
@@ -39,7 +44,14 @@ ENV CC=gcc-${GCC_VERSION} \
     CUDAHOSTCXX=g++-${GCC_VERSION}
 
 WORKDIR /src
-COPY . .
+
+# Fetch just the pinned ref. fetch-by-ref takes a commit, tag or branch (unlike
+# --branch, which rejects a bare hash), and --depth 1 keeps the download small.
+RUN git init -q . \
+    && git remote add origin https://github.com/ggerganov/llama.cpp.git \
+    && git fetch -q --depth 1 origin "${LLAMA_CPP_REF}" \
+    && git checkout -q FETCH_HEAD \
+    && rm -rf .git
 
 # LLAMA_BUILD_UI=OFF: this stack serves Open WebUI, so skip the node UI build.
 RUN cmake -B build -DCMAKE_BUILD_TYPE=Release \
