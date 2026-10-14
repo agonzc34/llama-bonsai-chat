@@ -1,10 +1,11 @@
 # llama.cpp, PrismML fork (branch "prism"), with CUDA - llama-server only.
 #
-# The build context is the llama.cpp source tree, this Dockerfile lives outside
-# it (see the build section of docker-compose.yml):
+# The image fetches the fork itself, so no local checkout is needed. The build
+# context is this repo (see the build section of docker-compose.yml) and only the
+# Dockerfile is read from it:
 #
 #     docker build -t llama-bonsai:cuda-prism \
-#         -f Dockerfile --build-arg CUDA_DOCKER_ARCH=86 ../llama-bonsai
+#         -f Dockerfile --build-arg CUDA_DOCKER_ARCH=86 --build-arg LLAMA_CPP_REF=prism .
 #
 # The chat UI in this stack is Open WebUI, not the embedded one.
 
@@ -28,6 +29,9 @@ ARG GGML_NATIVE_BUILD=ON
 # Keep OFF on AMD Zen 4 (Ryzen 7000): it has AVX512-VNNI but no VEX AVX-VNNI, so
 # AVX-VNNI codegen emits vpdpbusd instructions the CPU rejects with SIGILL.
 ARG GGML_AVX_VNNI_BUILD=OFF
+# PrismML fork ref to fetch: the "prism" branch, or a commit hash to pin a
+# revision. Overridable via LLAMA_CPP_REF.
+ARG LLAMA_CPP_REF=prism
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         gcc-${GCC_VERSION} g++-${GCC_VERSION} build-essential cmake git \
@@ -39,7 +43,14 @@ ENV CC=gcc-${GCC_VERSION} \
     CUDAHOSTCXX=g++-${GCC_VERSION}
 
 WORKDIR /src
-COPY . .
+
+# Fetch just the pinned ref. fetch-by-ref takes a branch, tag or commit (unlike
+# --branch, which rejects a bare hash); --depth 1 keeps the download small.
+RUN git init -q . \
+    && git remote add origin https://github.com/PrismML-Eng/llama.cpp.git \
+    && git fetch -q --depth 1 origin "${LLAMA_CPP_REF}" \
+    && git checkout -q FETCH_HEAD \
+    && rm -rf .git
 
 # LLAMA_BUILD_UI=OFF: this stack serves Open WebUI, so skip the node UI build.
 RUN cmake -B build -DCMAKE_BUILD_TYPE=Release \

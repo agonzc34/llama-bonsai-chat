@@ -10,13 +10,12 @@ serving `Ternary-Bonsai-2-27B-PQ2_0.gguf`, with Open WebUI in front of it.
       models/              .gguf files, bind-mounted read-only
       README.md
 
-The build context for the image is the source tree at `../llama-bonsai`
-(adjust `context:` in docker-compose.yml if yours lives elsewhere).
+The image fetches the fork itself at build time (see `LLAMA_CPP_REF`), so no
+`../llama-bonsai` checkout is needed next to this repo.
 
 ## Quick start
 
-1. Put the model in `models/` (this folder already hard-links the one from
-   `../llama-bonsai/build`).
+1. Put the model in `models/` (a hard link or copy of `Ternary-Bonsai-*.gguf`).
 
 2. Build and start:
 
@@ -134,7 +133,7 @@ on a different CPU.
     docker compose exec llama nvidia-smi
     docker compose exec llama llama-cli -m /models/<model> -ngl 0 -p hi -n 16
 
-After `git pull` in `../llama-bonsai`, `docker compose up -d --build` is all it
+After changing `LLAMA_CPP_REF` in `.env`, `docker compose up -d --build` is all it
 takes to move to the new revision.
 
 Changing the model: drop the `.gguf` into `models/`, set `MODEL_FILE` and
@@ -178,12 +177,6 @@ model for titles/compaction, subagents and channels.
 
 Optional, one line each in the compose file:
 
-- Voice input: on. An empty AUDIO_STT_ENGINE means local faster-whisper on this
-  container's CPU (WHISPER_MODEL=base, int8) - measured here at 11 s of audio
-  transcribed in 0.8 s, with Spanish/English auto-detected.
-- Speech output: Piper (OHF-Voice/piper1-gpl) in the tts service, also on CPU.
-  Voice alloy speaks English and echo speaks Spanish; both voices are baked into
-  the image.
 - Code execution: already enabled with the pyodide engine, which runs Python in
   the browser. Real Python with a filesystem needs a Jupyter container.
 - Hardening: after creating the admin account, set ENABLE_SIGNUP=false. The
@@ -196,44 +189,18 @@ Optional, one line each in the compose file:
 Open WebUI's search and page reading are served by five containers that come up
 with this stack: firecrawl-api (the HTTP API on :3002, internal only),
 firecrawl-playwright (renders pages), firecrawl-rabbitmq (queue), firecrawl-redis
-(rate limiting and cache) and firecrawl-postgres (queue state). The images
-(firecrawl-api, firecrawl-playwright-service, firecrawl-nuq-postgres) are already
-on this machine and are reused, so the first `up` builds and downloads nothing.
+(rate limiting and cache) and firecrawl-postgres (queue state). The API, browser
+and database images are pulled from ghcr.io (firecrawl/firecrawl,
+firecrawl/playwright-service, firecrawl/nuq-postgres), so no firecrawl source
+checkout is needed.
 
 They are internal on purpose: no host port is published, which keeps them clear
-of the standalone firecrawl stack in ../firecrawl. To poke the API from the host,
-uncomment the `ports:` block on firecrawl-api in docker-compose.yml and pick a
-free port (3002 is taken).
+of any other firecrawl stack. To poke the API from the host, uncomment the
+`ports:` block on firecrawl-api in docker-compose.yml and pick a free port (3002
+is taken).
 
 Queue state in redis and postgres is deliberately not persisted - if a crawl is
 in flight while the stack restarts, that job is lost, which is fine for search.
-
-### Speech (Whisper in, Piper out)
-
-Both run on this host's CPU, so neither touches the GPU budget.
-
-Speech to text: local faster-whisper inside the open-webui container. In this
-build an empty `AUDIO_STT_ENGINE` selects that local path, not the browser.
-Measured: 11 s of English audio transcribed in 0.8 s, and a synthetic Spanish
-clip auto-detected at 0.94. `WHISPER_MODEL=base` is multilingual; `small` is
-slower and better with accents or noise.
-
-Text to speech: the `tts` service, Piper (OHF-Voice/piper1-gpl) behind an
-OpenAI-compatible `/v1/audio/speech` endpoint (`tts/app.py`, built by
-`tts/Dockerfile`). Two medium voices are baked into the image, one per language,
-selected by voice:
-
-    alloy   English  (en_US-lessac-medium)
-    echo    Spanish  (es_ES-davefx-medium)
-
-Measured warm latency: 0.56 s per sentence in English, 0.46 s in Spanish. The
-image is 920 MB, needs no torch, and the wheel embeds espeak-ng. Open WebUI asks
-for mp3; the server transcodes with ffmpeg.
-
-To add a voice, take a name from https://huggingface.co/rhasspy/piper-voices, add
-it to VOICES in tts/app.py, add it to the download loop in tts/Dockerfile, then
-`docker compose up -d --build tts`. Piper also takes `speed` (mapped to
-length_scale) and multi-speaker voices via the `speaker` field.
 
 ### Changing a setting later
 
@@ -279,8 +246,6 @@ expected to work, and what needs attention:
   %UserProfile%\.wslconfig: `[wsl2]` with `memory=12GB` and `processors=8`.
 - Port 3000 is sometimes inside a Hyper-V reserved range; `netsh int ipv4 show
   excludedportrange protocol=tcp` shows it, and WEBUI_PORT in .env moves it.
-- Firecrawl's build contexts point at ../firecrawl/apps/*: clone that repo
-  alongside, or uncomment the published `image:` lines in the compose file.
 - Without an NVIDIA GPU, drop the `deploy:` block on the llama service and set
   N_GPU_LAYERS=0. It runs, at roughly 5 tok/s instead of 31.
 
