@@ -13,6 +13,12 @@ services:
         LLAMA_CPP_REF: "${LLAMA_CPP_REF:-b11612}"
     image: llama-chat:cuda
     restart: unless-stopped
+    # Cap the container's memory. The expert weights are memory-mapped from the
+    # .gguf, so the page cache is reclaimable: with a hard limit here the kernel
+    # keeps at most this much of the model in RAM and re-reads the rest from the
+    # SSD. This is what "offload the experts to SSD" means in practice.
+    mem_limit: ${LLAMA_MEM_LIMIT:-8G}
+    memswap_limit: ${LLAMA_MEM_LIMIT:-8G}
     ports:
       - "${LLAMA_PORT:-8080}:8080"
     volumes:
