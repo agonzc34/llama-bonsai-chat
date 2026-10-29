@@ -1,7 +1,0 @@
-# The build context is this repo, but the llama image only reads Dockerfile and
-# fetches the fork itself, so nothing else needs to reach the daemon.
-models/
-*.gguf
-.git/
-.env
-*.md

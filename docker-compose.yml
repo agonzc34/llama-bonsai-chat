@@ -1,52 +1,29 @@
 name: llama-bonsai-chat
 
 services:
-  llama:
-    build:
-      # Context is this repo; the Dockerfile fetches the PrismML fork itself.
-      context: .
-      dockerfile: Dockerfile
-      args:
-        CUDA_DOCKER_ARCH: "${CUDA_ARCH:-86}"
-        GGML_NATIVE_BUILD: "${GGML_NATIVE_BUILD:-ON}"
-        GGML_AVX_VNNI_BUILD: "OFF"
-        LLAMA_CPP_REF: "${LLAMA_CPP_REF:-prism}"
-    image: llama-bonsai:cuda-prism
+  ollama:
+    image: ollama/ollama:0.40.13
     restart: unless-stopped
     ports:
-      - "${LLAMA_PORT:-8080}:8080"
+      - "${OLLAMA_PORT:-11434}:11434"
     volumes:
-      - ./models:/models:ro
+      - ollama-data:/root/.ollama
     # On a multi-GPU host, pin one card:
     #environment:
     #  CUDA_VISIBLE_DEVICES: "0"
-    command:
-      - -m
-      - /models/${MODEL_FILE:-Ternary-Bonsai-2-27B-PQ2_0.gguf}
-      - --mmproj
-      - /models/${MMPROJ_FILE:-Ternary-Bonsai-2-27B-mmproj-Q8_0.gguf}
-      - --alias
-      - "${MODEL_ALIAS:-Ternary-Bonsai-2-27B-PQ2_0}"
-      - -ngl
-      - "${N_GPU_LAYERS:-99}"
-      - -fa
-      - "on"
-      - -c
-      - "${CTX_SIZE:-65536}"
-      - --temp
-      - "1.0"
-      - --top-p
-      - "0.95"
-      - --top-k
-      - "20"
-      - --min-p
-      - "0.05"
-      - -n
-      - "${N_PREDICT:-16384}"
-      - --host
-      - "0.0.0.0"
-      - --port
-      - "8080"
+    environment:
+      OLLAMA_HOST: "0.0.0.0:11434"
+      # Same window as the old llama-server: one slot, one 64k context.
+      OLLAMA_CONTEXT_LENGTH: "${CTX_SIZE:-65536}"
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_MAX_LOADED_MODELS: "1"
+      # Never evict the model between chats.
+      OLLAMA_KEEP_ALIVE: "-1"
+      # Manual layer knob: bytes of VRAM to reserve per GPU, so fewer layers are
+      # offloaded. 0 = plain auto-fit (default). Set it in .env, not here.
+      OLLAMA_GPU_OVERHEAD: "${OLLAMA_GPU_OVERHEAD:-0}"
+      # Sampling (temp 1.0, top_p 0.95, top_k 20, min_p 0.05) is baked into
+      # bonsai-2:27b itself; Ollama schedules the GPU layers by available VRAM.
     deploy:
       resources:
         reservations:
@@ -55,11 +32,26 @@ services:
               count: all
               capabilities: [gpu]
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      test: ["CMD-SHELL", "OLLAMA_HOST=127.0.0.1:11434 ollama list >/dev/null"]
       interval: 15s
       timeout: 5s
       retries: 30
-      start_period: 300s
+      start_period: 60s
+
+  # One-shot: pull the model into the shared volume on first start, so
+  # `docker compose up -d` is still the only command. Exits when the pull is
+  # done (a no-op on later starts) and is skipped by `docker compose up -d`
+  # restarts because restart is "no".
+  ollama-init:
+    image: ollama/ollama:0.40.13
+    restart: "no"
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["ollama pull ${OLLAMA_MODEL:-bonsai-2:27b}"]
 
   open-webui:
     image: ghcr.io/open-webui/open-webui:v0.11.4
@@ -69,13 +61,13 @@ services:
     volumes:
       - open-webui-data:/app/backend/data
     environment:
-      OPENAI_API_BASE_URL: http://llama:8080/v1
-      OPENAI_API_KEY: "no-key-required"
-      ENABLE_OLLAMA_API: "false"
+      OLLAMA_BASE_URL: "http://ollama:11434"
+      ENABLE_OLLAMA_API: "true"
+      ENABLE_OPENAI_API: "false"
 
       # Model preselected in the picker, and defaults for its sampling and
       # answer length (the reasoning the model emits counts against max_tokens).
-      DEFAULT_MODELS: "${MODEL_ALIAS:-Ternary-Bonsai-2-27B-PQ2_0}"
+      DEFAULT_MODELS: "${OLLAMA_MODEL:-bonsai-2:27b}"
       DEFAULT_MODEL_PARAMS: '{"max_tokens": 4096, "temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.05}'
 
       # Internet search and page reading, served by firecrawl-api below (in this
@@ -126,7 +118,7 @@ services:
       # Once the admin account exists, uncomment to stop new registrations:
       # ENABLE_SIGNUP: "false"
     depends_on:
-      llama:
+      ollama:
         condition: service_healthy
       firecrawl-api:
         condition: service_started
@@ -171,7 +163,7 @@ services:
       BROWSER_POOL_SIZE: "5"
       # Optional: an LLM enables the extract/JSON endpoints, not search.
       # OPENAI_API_KEY: ""
-      # OPENAI_BASE_URL: http://llama:8080/v1
+      # OPENAI_BASE_URL: http://ollama:11434/v1
     # To reach the API from the host, uncomment and use a free port
     # (3002 belongs to the other firecrawl stack):
     #ports:
@@ -257,4 +249,5 @@ services:
   # faster-whisper in open-webui (empty AUDIO_STT_ENGINE).
 
 volumes:
+  ollama-data:
   open-webui-data:

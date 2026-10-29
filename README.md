@@ -1,67 +1,103 @@
 # llama-bonsai chat stack
 
-llama.cpp (PrismML fork of ggml-org/llama.cpp, branch `prism`) built with CUDA,
-serving `Ternary-Bonsai-2-27B-PQ2_0.gguf` with its vision projector, and Open
-WebUI in front of it.
+Ollama (`ollama/ollama:0.40.13`) serving Prism ML's `bonsai-2:27b` — ternary
+`qwen35`, 26.9B parameters, vision projector — with Open WebUI in front and
+Firecrawl for web search. No build step: both images come from their registries.
 
     llama-bonsai-chat/
-      Dockerfile           CUDA build of the fork, produces llama-server
-      docker-compose.yml   llama + open-webui + firecrawl (7 services)
-      .env                 model, ports, -ngl, context, CUDA arch
-      models/              .gguf files, bind-mounted read-only
+      docker-compose.yml   ollama + ollama-init + open-webui + firecrawl (8 services)
+      .env                 model, ports, context window
+      models/              PQ2_0 gguf files - unused by this stack, see below
       README.md
-
-The image fetches the fork itself at build time (see `LLAMA_CPP_REF`), so no
-`../llama-bonsai` checkout is needed next to this repo.
 
 ## Quick start
 
-1. Put the model and its vision projector in `models/` (a hard link or copy;
-   both are in `prism-ml/Ternary-Bonsai-2-27B-gguf`):
+    docker compose up -d
 
-       Ternary-Bonsai-2-27B-PQ2_0.gguf
-       Ternary-Bonsai-2-27B-mmproj-Q8_0.gguf
+That pulls the Ollama image, starts the server, and the one-shot `ollama-init`
+service pulls the 8.3 GB `bonsai-2:27b` into the `ollama-data` volume. The pull
+is a no-op on later starts, so this is still the only command. Then open
+http://localhost:3000 and create the first account (it becomes admin). The
+Ollama API is on http://localhost:11435 (port 11434 is reserved for a native
+Ollama on this box; `OLLAMA_PORT` in `.env` moves it), with the
+OpenAI-compatible endpoint at `/v1`.
 
-   `MMPROJ_FILE` in `.env` selects the projector; the compose command passes it
-   as `--mmproj`, which is what enables image input.
+Watch the pull the first time:
 
-2. Build and start:
+    docker compose logs -f ollama-init
 
-       docker compose up -d --build
+## Why the model comes from the Ollama library
 
-   First build compiles the CPU backend plus the CUDA kernels for one
-   architecture: about 3 minutes on this 12-core box, and the image is 3.2 GB.
-   Building several CUDA architectures or the embedded UI multiplies that.
-   Later builds reuse the layer cache and only rebuild what changed.
+The `models/` directory holds `Ternary-Bonsai-2-27B-PQ2_0.gguf`, which only
+runs in Prism ML's llama.cpp fork: `PQ2_0` (ggml type 142) and the Hadamard
+activation runtime are not in upstream llama.cpp, so Ollama rejects the file.
+Prism ML publishes an official Ollama build instead:
 
-3. Open http://localhost:3000 and create the first account - it becomes admin.
-   The OpenAI-compatible API is on http://localhost:8080 as well.
+    bonsai-2:27b     8.3 GB     qwen35, Q2_0 weights, Q8_0 vision projector
+                              256K context, vision, thinking, tool calling
 
-## Using CUDA in the llama.cpp container
+`ollama show bonsai-2:27b` prints the baked-in parameters — exactly the
+sampling this stack wants: `temperature 1.0`, `top_p 0.95`, `top_k 20`,
+`min_p 0.05`.
+Do not duplicate them in `.env`; Ollama does not read sampling parameters from
+the environment. Open WebUI still sends the same values per request through
+`DEFAULT_MODEL_PARAMS`, plus `max_tokens 4096` (the reasoning the model emits
+counts against it).
 
-You install nothing CUDA-related in the container. The image is built on the
-official NVIDIA base images and takes the driver from the host at start time.
+The old `.gguf` files in `models/` are untouched but unused; delete them if the
+~8.5 GB matters.
 
-On the host you need two things:
+## Model settings
 
-  - a working driver, i.e. `nvidia-smi` prints your GPU
-  - `nvidia-container-toolkit`, and the Docker daemon configured to use it
+`.env` has the only knob that is not in the model itself:
 
-This machine already has both: driver 580.178.04, toolkit 1.20.1, and
-/etc/docker/daemon.json contains
+    OLLAMA_MODEL=bonsai-2:27b
+    CTX_SIZE=65536            # -> OLLAMA_CONTEXT_LENGTH
+    OLLAMA_PORT=11435
+    WEBUI_PORT=3000
 
-    { "runtimes": { "nvidia": { "path": "nvidia-container-runtime", "args": [] } } }
+`CTX_SIZE` is the context window for the one slot (`OLLAMA_NUM_PARALLEL=1`), the
+same 64k the old llama-server ran. The model supports up to 256K, but 64k of KV
+cache plus the weights overflows a 12 GB card: here Ollama keeps 80% of the
+layers on the GPU and the rest on the CPU (13 GB total, 11 GiB VRAM). Raise it
+in `.env` if you have a bigger GPU.
 
-On a fresh machine:
+GPU layers are not a setting: Ollama measures free VRAM at load time and puts
+as many layers on the GPU as fit, the rest on the CPU. There is no `-ngl`
+equivalent to tune. Check what it decided:
+
+    docker compose exec ollama ollama ps
+    # NAME            SIZE     PROCESSOR          CONTEXT
+    # bonsai-2:27b    13 GB    20%/80% CPU/GPU    65536
+
+`PROCESSOR` showing a split means the model did not fit; lower `CTX_SIZE`, or
+free VRAM. Throughput follows that split — measured on this RTX 3060 at the
+20/80 split and 64k: ~19 tokens/s, against ~31 with everything on the GPU.
+
+If you need to steer the split by hand, there is no `OLLAMA_NUM_GPU`: Ollama
+schedules layers itself. Two real knobs:
+
+- `OLLAMA_GPU_OVERHEAD` (commented in `.env`) reserves bytes of VRAM per GPU,
+  which pushes more layers to the CPU. Good for leaving room for another
+  process; it is not a layer count.
+- `num_gpu` is the exact per-model layer count. Set it in Open WebUI's model
+  advanced parameters, or in a Modelfile (`PARAMETER num_gpu 33` + `ollama
+  create`). Open WebUI's setting is stored in its database and seeds from
+  `DEFAULT_MODEL_PARAMS` if you add it there.
+
+## GPU access
+
+Nothing CUDA-related is installed in the container. The `ollama/ollama` image
+bundles the CUDA runtime and takes the driver from the host at start time.
+
+On the host you need a working driver (`nvidia-smi` prints your GPU) and
+`nvidia-container-toolkit` configured for Docker:
 
     sudo apt-get install -y nvidia-container-toolkit
     sudo nvidia-ctk runtime configure --runtime=docker
     sudo systemctl restart docker
 
-How the GPU reaches the container: the toolkit injects the driver's
-`libcuda.so.1` and the device nodes when the container starts, so the host
-driver decides which CUDA versions you may run inside the image (driver 580
-covers CUDA 12.x and 13.x). Compose asks for it with
+Compose asks for the GPU with the usual block:
 
     deploy:
       resources:
@@ -71,101 +107,30 @@ covers CUDA 12.x and 13.x). Compose asks for it with
               count: all
               capabilities: [gpu]
 
-which is the compose spelling of `docker run --gpus all`. The equivalent
-one-off command:
+which is the compose spelling of `docker run --gpus all`. To pin one card on a
+multi-GPU host, uncomment `CUDA_VISIBLE_DEVICES` in the ollama service.
 
-    docker run --rm --gpus all llama-bonsai:cuda-prism -m /models/<model> -ngl 99
+Verify from inside a container — this is the real proof, because the driver is
+injected from the host:
 
-Verify from inside a container:
+    docker compose exec ollama nvidia-smi
 
-    docker compose exec llama nvidia-smi
-
-That is the real proof, because the driver is injected from the host: if
-nvidia-smi works in there, CUDA works. Watch the host's `nvidia-smi` while the
-container loads too - a full offload of this model takes about 9.9 GB.
-
-This fork prints nothing about layer offload at the default verbosity (the log
-goes from "loading model" straight to "listening on"), so judge the GPU by
-nvidia-smi and by the tokens/s: ~28 tok/s at `-ngl 99`, ~5 tok/s with everything
-on the CPU.
-
-### -ngl / --n-gpu-layers
-
-Number of layers to run on the GPU, not megabytes. Bonsai is a dense `qwen35`
-model (64 layers, no experts), so this is the only VRAM knob - there is nothing
-to split with `--n-cpu-moe`. The rest run on the CPU, so a partial offload costs
-more than its share: on this box the fused Gated Delta Net kernels get disabled as
-soon as one layer stays on the CPU, which took throughput from ~35 tok/s
-(`-ngl 99`) down to ~10.6 tok/s (`-ngl 45`). Watch `nvidia-smi` while it loads.
-
-Measured here with the default 64k context and the mmproj loaded
-(`Ternary-Bonsai-2-27B-PQ2_0`), each row leaving ~0.4-0.7 GiB free:
-
-| GPU target | `-ngl` | VRAM used |
-|------------|--------|-----------|
-| 12 GB      | 57     | 11.4 GiB  |
-| 8 GB       | 33     |  7.6 GiB  |
-| 6 GB       | 19     |  5.3 GiB  |
-
-That is ~0.16 GiB per layer on the GPU. Context and slot count are part of the
-budget too: at the old 32k context the same model used ~1 GiB less, so raising
-`CTX_SIZE` pushes `-ngl` down to stay in the same VRAM. `-ngl 99` (all 64 layers)
-needs ~12.7 GiB once context and mmproj are counted.
-
-Without `--parallel`, the server picks 4 slots that share one unified KV cache: a
-single chat can use the whole 64k, and concurrent ones share it.
-
-### Choosing the GPU
-
-    environment:
-      CUDA_VISIBLE_DEVICES: "0"
-
-### CUDA architecture
-
-`CUDA_ARCH` in `.env` must include your GPU's compute capability, otherwise
-CUDA finds no usable kernel image and falls back to CPU. 3060 -> 86.
-
-    ./detect-cuda-arch.sh          # prints 86 on this machine
-    ./detect-cuda-arch.sh --set    # writes CUDA_ARCH=86 into .env
-
-Any of these give the same answer: `nvidia-smi --query-gpu=compute_cap`,
-`cudaDeviceGetAttribute(cudaDevAttrComputeCapabilityMajor/Minor)` in the CUDA
-runtime API, `torch.cuda.get_device_capability()`, or `nvcc -arch=native`
-(which the `--dryrun` flag will print out without compiling).
-
-The arch is pinned at build time on purpose: `docker build` has no GPU attached
-(the driver is only injected into a running container that reserved a GPU), and
-ggml's own "native" fallback then produces garbage archs - its
-`ggml/src/ggml-cuda/CMakeLists.txt` says so in a comment. Several GPUs:
-`CUDA_ARCH="86;89"`.
-
-### CPU flags
-
-The image builds the CPU backend with `-march=native` and AVX-VNNI disabled
-(`GGML_AVX_VNNI_BUILD=OFF`). Do not turn AVX-VNNI on for this machine: this
-Ryzen 9 7900X (Zen 4) has AVX512-VNNI but no VEX AVX-VNNI, so a VEX-encoded
-`vpdpbusd` raises SIGILL, and it only shows up when some layer runs on the CPU.
-
-`GGML_NATIVE_BUILD=ON` ties the image to the CPU of the machine that builds it.
-Set it to `OFF` (and pick features explicitly) when the same image has to run
-on a different CPU.
+If `nvidia-smi` works there, CUDA works. `ollama ps` then shows whether the
+model actually landed on the GPU.
 
 ## Common operations
 
-    docker compose logs -f llama          # server log
-    docker compose restart llama
-    docker compose down                   # stop, keeps the Open WebUI volume
-    docker compose up -d --build          # rebuild after updating the source
-    docker compose exec llama nvidia-smi
-    docker compose exec llama llama-cli -m /models/<model> -ngl 0 -p hi -n 16
+    docker compose logs -f ollama          # server log
+    docker compose logs -f ollama-init     # first-run pull
+    docker compose restart ollama
+    docker compose down                    # keeps ollama-data and open-webui-data
+    docker compose exec ollama ollama list
+    docker compose exec ollama ollama ps
+    docker compose exec ollama ollama run bonsai-2:27b "hola"
 
-After changing `LLAMA_CPP_REF` in `.env`, `docker compose up -d --build` is all it
-takes to move to the new revision.
-
-Changing the model: drop the `.gguf` into `models/`, set `MODEL_FILE` and
-`MODEL_ALIAS` in `.env`, `docker compose up -d`. The alias is what Open WebUI
-puts in its model picker; without it the model id is the full path inside the
-container (`/models/...`).
+Changing the model: set `OLLAMA_MODEL` in `.env` (any library name or tag), then
+`docker compose up -d` — `ollama-init` pulls the new one. Open WebUI picks it up
+from `DEFAULT_MODELS`.
 
 ## Chatbot features
 
@@ -186,7 +151,7 @@ running stack:
   a Spanish question scores 0.87 against an English passage and 0.76 against an
   unrelated one, so cross-lingual retrieval works.
 - Long chats: ENABLE_CONTEXT_COMPACTION with a 20000-token threshold. The
-  server has one 32k context shared by 4 slots, so a chat has to be compacted
+  server has one 64k context for the one slot, so a chat has to be compacted
   before it overflows.
 - Fewer round trips: title generation on, follow-up suggestions and auto-tags
   off. Every background call costs seconds on a single GPU. Note the 0.11.x
@@ -194,8 +159,7 @@ running stack:
   interface settings, so ENABLE_FOLLOW_UP_GENERATION on its own does nothing to
   the UI - DEFAULT_INTERFACE_SETTINGS with autoFollowUps/autoTags false is the
   switch that actually removes them.
-- Model preset: DEFAULT_MODELS and DEFAULT_MODEL_PARAMS (max_tokens 4096, since
-  the reasoning this model emits counts against it).
+- Model preset: DEFAULT_MODELS and DEFAULT_MODEL_PARAMS (max_tokens 4096).
 
 Deliberately not enabled: image generation (no VRAM left), hybrid search and
 rerankers (a second model plus embeddings for everything), a separate small
@@ -205,10 +169,10 @@ Optional, one line each in the compose file:
 
 - Code execution: already enabled with the pyodide engine, which runs Python in
   the browser. Real Python with a filesystem needs a Jupyter container.
-- Hardening: after creating the admin account, set ENABLE_SIGNUP=false. The
-  llama server itself has no API key and allows every CORS origin - add
-  --api-key to its command and the same value as OPENAI_API_KEY if the box is
-  reachable from outside.
+- Hardening: after creating the admin account, set ENABLE_SIGNUP=false. Ollama
+  itself has no API key: it is bound on the host port and, like any Ollama
+  server, accepts every request it receives. Keep `OLLAMA_PORT` unpublished (or
+  firewall it) if the box is reachable from outside.
 
 ### Firecrawl services
 
@@ -241,12 +205,11 @@ or delete the row and restart:
 Setting ENABLE_PERSISTENT_CONFIG=false instead makes the environment
 authoritative, at the price of UI changes not surviving a restart.
 
-### Throughput budget
+## Disk
 
-Measured here with -ngl 99: about 31 tokens/s generated and 528 tokens/s of
-prompt processing, so 20k tokens of context is roughly 38 s before the first
-word appears. That is why search results and RAG chunks are kept small, and why
-anything calling the model in the background is switched off.
+- `ollama-data` volume: ~9 GB (model + projector + manifest).
+- `open-webui-data` volume: chats, uploads, embedding cache.
+- `models/`: ~8.5 GB of old PQ2_0 GGUF, unused by this stack.
 
 ## Windows / WSL2
 
@@ -258,33 +221,31 @@ expected to work, and what needs attention:
   runtime, so no daemon.json editing. Do not install an NVIDIA Linux driver
   inside WSL: the Windows driver is stubbed in as libcuda.so and the CUDA
   toolkit's bundled driver can overwrite it. Check first with
-  `docker run --rm --gpus all nvidia/cuda:12.6.3-base-ubuntu22.04 nvidia-smi`.
-- Rebuild the image there, do not copy this one. GGML_NATIVE_BUILD=ON bakes in
-  the instruction set of the machine that builds it, so an image built here can
-  fault on a different CPU. Set CUDA_ARCH to that machine's GPU (86, 89, 120).
-- Keep the project inside the WSL2 filesystem, not on /mnt/c: reading a 7 GB
-  GGUF across the Windows drive mount is slow. The models/ hardlink cannot cross
-  filesystems either - copy the .gguf instead of `ln`.
-- A CRLF checkout breaks detect-cuda-arch.sh (`\r: command not found`). Use
-  `git config --global core.autocrlf input`, or clone inside WSL.
+  `docker run --rm --gpus all ollama/ollama:0.40.13 nvidia-smi`.
+- Keep the project inside the WSL2 filesystem, not on /mnt/c: the Ollama volume
+  and its 8.3 GB model should not live on the Windows drive mount.
 - WSL2 takes about half the host RAM by default and this stack is heavy (model,
   Open WebUI, Firecrawl's Postgres/RabbitMQ/Redis/Playwright). Cap it in
   %UserProfile%\.wslconfig: `[wsl2]` with `memory=12GB` and `processors=8`.
 - Port 3000 is sometimes inside a Hyper-V reserved range; `netsh int ipv4 show
   excludedportrange protocol=tcp` shows it, and WEBUI_PORT in .env moves it.
-- Without an NVIDIA GPU, drop the `deploy:` block on the llama service and set
-  N_GPU_LAYERS=0. It runs, at roughly 5 tok/s instead of 31.
+- Without an NVIDIA GPU, drop the `deploy:` block on the ollama service. Ollama
+  runs on the CPU, at a few tokens/s instead of tens.
 
 ## Troubleshooting
 
-- `could not select device driver "" with capabilities: [[gpu]]` - the toolkit
-  or the daemon runtime is missing. Install nvidia-container-toolkit, run
-  `nvidia-ctk runtime configure --runtime=docker`, restart docker.
-- `CUDA error: no kernel image is available for execution on the device` - the
-  image was built for the wrong `CUDA_ARCH`; rebuild with the right one.
-- Server runs but throughput looks like CPU - check `-ngl`. `docker compose
-  exec llama nvidia-smi` must work and VRAM must be several GB.
-- `Illegal instruction` (SIGILL) right after "loading model" - CPU backend
-  built with AVX-VNNI. Rebuild the image; see the CPU flags section.
-- Container never becomes healthy - wrong `MODEL_FILE`, or the context size
-  does not fit in VRAM. Check `docker compose logs llama`.
+- `pull model manifest: file does not exist` in `ollama-init` - the tag in
+  `OLLAMA_MODEL` is wrong; check https://ollama.com/library/bonsai-2.
+- `ollama-init` exited without pulling - `docker compose up ollama-init` reruns
+  it; check `docker compose logs ollama-init`.
+- Server runs but throughput looks like CPU - `docker compose exec ollama
+  ollama ps` shows the GPU/CPU split; `nvidia-smi` must work inside the
+  container. A partial split means the context/VRAM budget is too tight.
+- Open WebUI lists no models - `ollama list` must show `bonsai-2:27b`, and
+  `OLLAMA_BASE_URL` must be `http://ollama:11434` (service name, not localhost).
+- Container never becomes healthy - check `docker compose logs ollama`; the
+  context size may not fit in VRAM.
+- Firecrawl's RabbitMQ shows unhealthy right after a cold start - its
+  healthcheck has a 5 s timeout and can lose the race while everything boots.
+  It turns healthy on the next check; `docker compose up -d` again resumes the
+  services that were held back.
